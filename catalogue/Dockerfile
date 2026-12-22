@@ -2,8 +2,8 @@ FROM node:24.23.0
 WORKDIR /app
 COPY package.json .
 COPY *.js .
-# RUN npm install
+RUN npm install
 # ENV MONGO="true" \
 #     MONGO_URL="mongodb://mongodb:27017/catalogue"
-# CMD ["node", "server.js"]
-CMD ["sleep", "1000"]
+ENV MONGO="MONGO_URL="mongodb://mongodb:27017/catalogue"
+CMD ["node", "server.js"]
