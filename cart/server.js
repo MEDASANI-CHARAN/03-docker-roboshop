@@ -1,408 +1,331 @@
-const instana = require('@instana/collector');
-// init tracing
-// MUST be done before loading anything else!
-instana({
-    tracing: {
-        enabled: true
-    }
+import { randomUUID } from 'node:crypto';
+import express from 'express';
+import { createClient } from 'redis';
+import pino from 'pino';
+import pinoHttp from 'pino-http';
+import promClient from 'prom-client';
+
+const PORT = process.env.CART_SERVER_PORT || 8080;
+const REDIS_HOST = process.env.REDIS_HOST || 'redis';
+const REDIS_URL = process.env.REDIS_URL || `redis://${REDIS_HOST}:6379`;
+const CATALOGUE_HOST = process.env.CATALOGUE_HOST || 'catalogue';
+const CATALOGUE_PORT = process.env.CATALOGUE_PORT || '8080';
+// carts expire after one hour of no activity
+const CART_TTL_SECONDS = Number(process.env.CART_TTL_SECONDS || 3600);
+const TAX_RATE = 0.2;
+
+const logger = pino({
+    level: process.env.LOG_LEVEL || 'info',
+    base: { service: 'cart' },
+    timestamp: pino.stdTimeFunctions.isoTime,
+    formatters: { level: (label) => ({ level: label }) }
 });
 
-const redis = require('redis');
-const request = require('request');
-const bodyParser = require('body-parser');
-const express = require('express');
-const pino = require('pino');
-const expPino = require('express-pino-logger');
-// Prometheus
-const promClient = require('prom-client');
-const Registry = promClient.Registry;
-const register = new Registry();
-const counter = new promClient.Counter({
+// ---------- Prometheus ----------
+const register = new promClient.Registry();
+promClient.collectDefaultMetrics({ register });
+const httpDuration = new promClient.Histogram({
+    name: 'http_request_duration_seconds',
+    help: 'HTTP request duration in seconds',
+    labelNames: ['method', 'route', 'status'],
+    registers: [register]
+});
+const itemsAdded = new promClient.Counter({
     name: 'items_added',
     help: 'running count of items added to cart',
     registers: [register]
 });
 
+// ---------- Redis ----------
+const redisClient = createClient({ url: REDIS_URL });
+redisClient.on('error', (err) => logger.error({ err }, 'Redis error'));
+redisClient.on('ready', () => logger.info('Redis connected'));
 
-var redisConnected = false;
+// ---------- helpers ----------
+const round2 = (n) => Math.round(n * 100) / 100;
 
-var redisHost = process.env.REDIS_HOST || 'redis'
-var catalogueHost = process.env.CATALOGUE_HOST || 'catalogue'
-var cataloguePort = process.env.CATALOGUE_PORT || '8080'
+function emptyCart() {
+    return { total: 0, tax: 0, items: [] };
+}
 
-const logger = pino({
-    level: 'info',
-    prettyPrint: false,
-    useLevelLabels: true
-});
-const expLogger = expPino({
-    logger: logger
-});
+// prices include 20% tax, so the tax part is total - total / 1.2
+function recalc(cart) {
+    cart.total = round2(cart.items.reduce((sum, item) => sum + item.subtotal, 0));
+    cart.tax = round2(cart.total - cart.total / (1 + TAX_RATE));
+    return cart;
+}
 
+async function loadCart(id) {
+    const data = await redisClient.get(id);
+    return data ? JSON.parse(data) : null;
+}
+
+async function saveCart(id, cart) {
+    await redisClient.set(id, JSON.stringify(cart), { EX: CART_TTL_SECONDS });
+}
+
+// returns the product, null if the SKU does not exist, throws if catalogue is down
+// the request id is passed on so catalogue logs the same id
+async function getProduct(sku, requestId) {
+    const url = `http://${CATALOGUE_HOST}:${CATALOGUE_PORT}/product/${encodeURIComponent(sku)}`;
+    const res = await fetch(url, {
+        headers: { 'X-Request-Id': requestId },
+        signal: AbortSignal.timeout(5000)
+    });
+    if (res.status === 404) {
+        return null;
+    }
+    if (!res.ok) {
+        throw new Error(`catalogue returned ${res.status}`);
+    }
+    return res.json();
+}
+
+function parseQty(value) {
+    const qty = Number.parseInt(value, 10);
+    return Number.isNaN(qty) ? null : qty;
+}
+
+// ---------- App ----------
 const app = express();
-
-app.use(expLogger);
+app.disable('x-powered-by');
+// one JSON line per request: method, url, status, duration and a request id.
+// the id comes from nginx (X-Request-Id) so one click can be followed across services
+app.use(pinoHttp({
+    logger,
+    genReqId: (req, res) => {
+        const id = req.headers['x-request-id'] || randomUUID();
+        res.setHeader('X-Request-Id', id);
+        return id;
+    },
+    // quietReqLogger puts requestId on every log line of the request
+    quietReqLogger: true,
+    customAttributeKeys: { reqId: 'requestId', responseTime: 'durationMs' },
+    customLogLevel: (req, res, err) => (err || res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info'),
+    customSuccessMessage: (req, res) => `${req.method} ${req.originalUrl} ${res.statusCode}`,
+    customErrorMessage: (req, res) => `${req.method} ${req.originalUrl} ${res.statusCode}`,
+    serializers: {
+        req: (req) => ({ method: req.method, url: req.url }),
+        res: (res) => ({ statusCode: res.statusCode })
+    },
+    autoLogging: { ignore: (req) => ['/health', '/metrics'].includes(req.url) }
+}));
+app.use(express.json({ limit: '100kb' }));
 
 app.use((req, res, next) => {
-    res.set('Timing-Allow-Origin', '*');
-    res.set('Access-Control-Allow-Origin', '*');
+    const end = httpDuration.startTimer();
+    res.on('finish', () => end({ method: req.method, route: req.route?.path ?? 'unmatched', status: res.statusCode }));
     next();
 });
 
-app.use((req, res, next) => {
-    let dcs = [
-        "asia-northeast2",
-        "asia-south1",
-        "europe-west3",
-        "us-east1",
-        "us-west1"
-    ];
-    let span = instana.currentSpan();
-    span.annotate('custom.sdk.tags.datacenter', dcs[Math.floor(Math.random() * dcs.length)]);
-
+function requireRedis(req, res, next) {
+    if (!redisClient.isReady) {
+        req.log.error('redis not available');
+        return res.status(503).json({ message: 'redis not available' });
+    }
     next();
-});
-
-app.use(bodyParser.urlencoded({ extended: true }));
-app.use(bodyParser.json());
+}
 
 app.get('/health', (req, res) => {
-    var stat = {
-        app: 'OK',
-        redis: redisConnected
+    const redis = redisClient.isReady;
+    res.status(redis ? 200 : 503).json({ app: 'OK', redis });
+});
+
+app.get('/metrics', async (req, res) => {
+    res.set('Content-Type', register.contentType);
+    res.send(await register.metrics());
+});
+
+// get cart
+app.get('/cart/:id', requireRedis, async (req, res) => {
+    const cart = await loadCart(req.params.id);
+    if (!cart) {
+        return res.status(404).json({ message: 'cart not found' });
+    }
+    res.json(cart);
+});
+
+// delete cart (called by payment after an order)
+app.delete('/cart/:id', requireRedis, async (req, res) => {
+    const deleted = await redisClient.del(req.params.id);
+    if (deleted !== 1) {
+        return res.status(404).json({ message: 'cart not found' });
+    }
+    res.json({ message: 'OK' });
+});
+
+// move the anonymous cart to the user at login, merging with any cart the user already has
+app.get('/rename/:from/:to', requireRedis, async (req, res) => {
+    const from = await loadCart(req.params.from);
+    if (!from) {
+        return res.status(404).json({ message: 'cart not found' });
+    }
+    const to = (await loadCart(req.params.to)) ?? emptyCart();
+    for (const item of from.items) {
+        const existing = to.items.find((i) => i.sku === item.sku);
+        if (existing && item.sku !== 'SHIP') {
+            existing.qty += item.qty;
+            existing.subtotal = round2(existing.price * existing.qty);
+        } else if (!existing) {
+            to.items.push(item);
+        }
+    }
+    recalc(to);
+    await saveCart(req.params.to, to);
+    await redisClient.del(req.params.from);
+    res.json(to);
+});
+
+// add qty of sku to the cart, creating the cart if needed
+// GET kept for compatibility with the old API, the new frontend uses POST
+async function addToCart(req, res) {
+    const qty = parseQty(req.params.qty);
+    if (qty === null) {
+        return res.status(400).json({ message: 'quantity must be a number' });
+    }
+    if (qty < 1) {
+        return res.status(400).json({ message: 'quantity has to be greater than zero' });
+    }
+
+    let product;
+    try {
+        product = await getProduct(req.params.sku, req.id);
+    } catch (err) {
+        req.log.error({ err }, 'catalogue lookup failed');
+        // 504 = catalogue too slow, 502 = catalogue down or broken
+        if (err.name === 'TimeoutError') {
+            return res.status(504).json({ message: 'catalogue did not answer in time' });
+        }
+        return res.status(502).json({ message: 'catalogue not available' });
+    }
+    if (!product) {
+        return res.status(404).json({ message: 'product not found' });
+    }
+    if (product.instock === 0) {
+        return res.status(409).json({ message: 'out of stock' });
+    }
+
+    const cart = (await loadCart(req.params.id)) ?? emptyCart();
+    const existing = cart.items.find((i) => i.sku === req.params.sku);
+    const newQty = (existing?.qty ?? 0) + qty;
+    if (newQty > product.instock) {
+        return res.status(409).json({ message: `only ${product.instock} in stock` });
+    }
+
+    if (existing) {
+        existing.qty = newQty;
+        existing.subtotal = round2(existing.price * newQty);
+    } else {
+        cart.items.push({
+            qty,
+            sku: product.sku,
+            name: product.name,
+            price: product.price,
+            subtotal: round2(qty * product.price)
+        });
+    }
+    recalc(cart);
+    await saveCart(req.params.id, cart);
+    itemsAdded.inc(qty);
+    res.json(cart);
+}
+app.route('/add/:id/:sku/:qty').get(requireRedis, addToCart).post(requireRedis, addToCart);
+
+// set quantity of an item, qty 0 removes it
+async function updateCart(req, res) {
+    const qty = parseQty(req.params.qty);
+    if (qty === null) {
+        return res.status(400).json({ message: 'quantity must be a number' });
+    }
+    if (qty < 0) {
+        return res.status(400).json({ message: 'negative quantity not allowed' });
+    }
+    const cart = await loadCart(req.params.id);
+    if (!cart) {
+        return res.status(404).json({ message: 'cart not found' });
+    }
+    const idx = cart.items.findIndex((i) => i.sku === req.params.sku);
+    if (idx === -1) {
+        return res.status(404).json({ message: 'not in cart' });
+    }
+    if (qty === 0) {
+        cart.items.splice(idx, 1);
+    } else {
+        cart.items[idx].qty = qty;
+        cart.items[idx].subtotal = round2(cart.items[idx].price * qty);
+    }
+    recalc(cart);
+    await saveCart(req.params.id, cart);
+    res.json(cart);
+}
+app.route('/update/:id/:sku/:qty').get(requireRedis, updateCart).post(requireRedis, updateCart);
+
+// add or replace the shipping line (called by shipping service)
+app.post('/shipping/:id', requireRedis, async (req, res) => {
+    const shipping = req.body ?? {};
+    if (shipping.distance === undefined || shipping.cost === undefined || shipping.location === undefined) {
+        req.log.warn({ shipping }, 'shipping data missing');
+        return res.status(400).json({ message: 'shipping data missing' });
+    }
+    const cart = await loadCart(req.params.id);
+    if (!cart) {
+        return res.status(404).json({ message: 'cart not found' });
+    }
+    const item = {
+        qty: 1,
+        sku: 'SHIP',
+        name: `shipping to ${shipping.location}`,
+        price: shipping.cost,
+        subtotal: shipping.cost
     };
-    res.json(stat);
-});
-
-// Prometheus
-app.get('/metrics', (req, res) => {
-    res.header('Content-Type', 'text/plain');
-    res.send(register.metrics());
-});
-
-
-// get cart with id
-app.get('/cart/:id', (req, res) => {
-    redisClient.get(req.params.id, (err, data) => {
-        if(err) {
-            req.log.error('ERROR', err);
-            res.status(500).send(err);
-        } else {
-            if(data == null) {
-                res.status(404).send('cart not found');
-            } else {
-                res.set('Content-Type', 'application/json');
-                res.send(data);
-            }
-        }
-    });
-});
-
-// delete cart with id
-app.delete('/cart/:id', (req, res) => {
-    redisClient.del(req.params.id, (err, data) => {
-        if(err) {
-            req.log.error('ERROR', err);
-            res.status(500).send(err);
-        } else {
-            if(data == 1) {
-                res.send('OK');
-            } else {
-                res.status(404).send('cart not found');
-            }
-        }
-    });
-});
-
-// rename cart i.e. at login
-app.get('/rename/:from/:to', (req, res) => {
-    redisClient.get(req.params.from, (err, data) => {
-        if(err) {
-            req.log.error('ERROR', err);
-            res.status(500).send(err);
-        } else {
-            if(data == null) {
-                res.status(404).send('cart not found');
-            } else {
-                var cart = JSON.parse(data);
-                saveCart(req.params.to, cart).then((data) => {
-                    res.json(cart);
-                }).catch((err) => {
-                    req.log.error(err);
-                    res.status(500).send(err);
-                });
-            }
-        }
-    });
-});
-
-// update/create cart
-app.get('/add/:id/:sku/:qty', (req, res) => {
-    // check quantity
-    var qty = parseInt(req.params.qty);
-    if(isNaN(qty)) {
-        req.log.warn('quantity not a number');
-        res.status(400).send('quantity must be a number');
-        return;
-    } else if(qty < 1) {
-        req.log.warn('quantity less than one');
-        res.status(400).send('quantity has to be greater than zero');
-        return;
-    }
-
-    // look up product details
-    getProduct(req.params.sku).then((product) => {
-        req.log.info('got product', product);
-        if(!product) {
-            res.status(404).send('product not found');
-            return;
-        }
-        // is the product in stock?
-        if(product.instock == 0) {
-            res.status(404).send('out of stock');
-            return;
-        }
-        // does the cart already exist?
-        redisClient.get(req.params.id, (err, data) => {
-            if(err) {
-                req.log.error('ERROR', err);
-                res.status(500).send(err);
-            } else {
-                var cart;
-                if(data == null) {
-                    // create new cart
-                    cart = {
-                        total: 0,
-                        tax: 0,
-                        items: []
-                    };
-                } else {
-                    cart = JSON.parse(data);
-                }
-                req.log.info('got cart', cart);
-                // add sku to cart
-                var item = {
-                    qty: qty,
-                    sku: req.params.sku,
-                    name: product.name,
-                    price: product.price,
-                    subtotal: qty * product.price
-                };
-                var list = mergeList(cart.items, item, qty);
-                cart.items = list;
-                cart.total = calcTotal(cart.items);
-                // work out tax
-                cart.tax = calcTax(cart.total);
-
-                // save the new cart
-                saveCart(req.params.id, cart).then((data) => {
-                    counter.inc(qty);
-                    res.json(cart);
-                }).catch((err) => {
-                    req.log.error(err);
-                    res.status(500).send(err);
-                });
-            }
-        });
-    }).catch((err) => {
-        req.log.error(err);
-        res.status(500).send(err);
-    });
-});
-
-// update quantity - remove item when qty == 0
-app.get('/update/:id/:sku/:qty', (req, res) => {
-    // check quantity
-    var qty = parseInt(req.params.qty);
-    if(isNaN(qty)) {
-        req.log.warn('quanity not a number');
-        res.status(400).send('quantity must be a number');
-        return;
-    } else if(qty < 0) {
-        req.log.warn('quantity less than zero');
-        res.status(400).send('negative quantity not allowed');
-        return;
-    }
-
-    // get the cart
-    redisClient.get(req.params.id, (err, data) => {
-        if(err) {
-            req.log.error('ERROR', err);
-            res.status(500).send(err);
-        } else {
-            if(data == null) {
-                res.status(404).send('cart not found');
-            } else {
-                var cart = JSON.parse(data);
-                var idx;
-                var len = cart.items.length;
-                for(idx = 0; idx < len; idx++) {
-                    if(cart.items[idx].sku == req.params.sku) {
-                        break;
-                    }
-                }
-                if(idx == len) {
-                    // not in list
-                    res.status(404).send('not in cart');
-                } else {
-                    if(qty == 0) {
-                        cart.items.splice(idx, 1);
-                    } else {
-                        cart.items[idx].qty = qty;
-                        cart.items[idx].subtotal = cart.items[idx].price * qty;
-                    }
-                    cart.total = calcTotal(cart.items);
-                    // work out tax
-                    cart.tax = calcTax(cart.total);
-                    saveCart(req.params.id, cart).then((data) => {
-                        res.json(cart);
-                    }).catch((err) => {
-                        req.log.error(err);
-                        res.status(500).send(err);
-                    });
-                }
-            }
-        }
-    });
-});
-
-// add shipping
-app.post('/shipping/:id', (req, res) => {
-    var shipping = req.body;
-    if(shipping.distance === undefined || shipping.cost === undefined || shipping.location == undefined) {
-        req.log.warn('shipping data missing', shipping);
-        res.status(400).send('shipping data missing');
+    const idx = cart.items.findIndex((i) => i.sku === 'SHIP');
+    if (idx === -1) {
+        cart.items.push(item);
     } else {
-        // get the cart
-        redisClient.get(req.params.id, (err, data) => {
-            if(err) {
-                req.log.error('ERROR', err);
-                res.status(500).send(err);
-            } else {
-                if(data == null) {
-                    req.log.info('no cart for', req.params.id);
-                    res.status(404).send('cart not found');
-                } else {
-                    var cart = JSON.parse(data);
-                    var item = {
-                        qty: 1,
-                        sku: 'SHIP',
-                        name: 'shipping to ' + shipping.location,
-                        price: shipping.cost,
-                        subtotal: shipping.cost
-                    };
-                    // check shipping already in the cart
-                    var idx;
-                    var len = cart.items.length;
-                    for(idx = 0; idx < len; idx++) {
-                        if(cart.items[idx].sku == item.sku) {
-                            break;
-                        }
-                    }
-                    if(idx == len) {
-                        // not already in cart
-                        cart.items.push(item);
-                    } else {
-                        cart.items[idx] = item;
-                    }
-                    cart.total = calcTotal(cart.items);
-                    // work out tax
-                    cart.tax = calcTax(cart.total);
-
-                    // save the updated cart
-                    saveCart(req.params.id, cart).then((data) => {
-                        res.json(cart);
-                    }).catch((err) => {
-                        req.log.error(err);
-                        res.status(500).send(err);
-                    });
-                }
-            }
-        });
+        cart.items[idx] = item;
     }
+    recalc(cart);
+    await saveCart(req.params.id, cart);
+    res.json(cart);
 });
 
-function mergeList(list, product, qty) {
-    var inlist = false;
-    // loop through looking for sku
-    var idx;
-    var len = list.length;
-    for(idx = 0; idx < len; idx++) {
-        if(list[idx].sku == product.sku) {
-            inlist = true;
-            break;
+// path exists but not for this method -> 405 with an Allow header
+app.use((req, res, next) => {
+    const allowed = new Set();
+    for (const layer of app.router.stack) {
+        if (layer.route && layer.match(req.path)) {
+            Object.keys(layer.route.methods).forEach((m) => allowed.add(m.toUpperCase()));
         }
     }
+    if (allowed.size === 0) return next();
+    if (allowed.has('GET')) allowed.add('HEAD');
+    res.set('Allow', [...allowed].join(', '));
+    res.status(405).json({ message: `method ${req.method} not allowed on ${req.path}` });
+});
 
-    if(inlist) {
-        list[idx].qty += qty;
-        list[idx].subtotal = list[idx].price * list[idx].qty;
-    } else {
-        list.push(product);
+app.use((req, res) => {
+    res.status(404).json({ message: `route ${req.method} ${req.path} not found` });
+});
+
+// Express 5 forwards errors thrown in async handlers here
+app.use((err, req, res, next) => {
+    if (err.type === 'entity.parse.failed') {
+        return res.status(400).json({ message: 'request body is not valid JSON' });
     }
-
-    return list;
-}
-
-function calcTotal(list) {
-    var total = 0;
-    for(var idx = 0, len = list.length; idx < len; idx++) {
-        total += list[idx].subtotal;
+    if (err.type === 'entity.too.large') {
+        return res.status(413).json({ message: 'request body too large' });
     }
+    req.log.error({ err }, 'unhandled error');
+    res.status(500).json({ message: 'internal server error' });
+});
 
-    return total;
-}
+redisClient.connect().catch((err) => logger.error({ err }, 'Redis initial connect failed'));
 
-function calcTax(total) {
-    // tax @ 20%
-    return (total - (total / 1.2));
-}
+const server = app.listen(PORT, () => logger.info(`cart started on port ${PORT}`));
 
-function getProduct(sku) {
-    return new Promise((resolve, reject) => {
-        request('http://' + catalogueHost + ':' + cataloguePort +'/product/' + sku, (err, res, body) => {
-            if(err) {
-                reject(err);
-            } else if(res.statusCode != 200) {
-                resolve(null);
-            } else {
-                // return object - body is a string
-                // TODO - catch parse error
-                resolve(JSON.parse(body));
-            }
-        });
+for (const signal of ['SIGTERM', 'SIGINT']) {
+    process.on(signal, () => {
+        logger.info(`${signal} received, shutting down`);
+        server.close(() => redisClient.quit().finally(() => process.exit(0)));
     });
 }
-
-function saveCart(id, cart) {
-    logger.info('saving cart', cart);
-    return new Promise((resolve, reject) => {
-        redisClient.setex(id, 3600, JSON.stringify(cart), (err, data) => {
-            if(err) {
-                reject(err);
-            } else {
-                resolve(data);
-            }
-        });
-    });
-}
-
-// connect to Redis
-var redisClient = redis.createClient({
-    host: redisHost
-});
-
-redisClient.on('error', (e) => {
-    logger.error('Redis ERROR', e);
-});
-redisClient.on('ready', (r) => {
-    logger.info('Redis READY', r);
-    redisConnected = true;
-});
-
-// fire it up!
-const port = process.env.CART_SERVER_PORT || '8080';
-app.listen(port, () => {
-    logger.info('Started on port', port);
-});
-
